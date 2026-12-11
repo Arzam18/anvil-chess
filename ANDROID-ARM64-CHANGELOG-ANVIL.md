@@ -9,6 +9,7 @@ Target: Android Bionic, `aarch64-linux-android`, API 24, NDK r27c (27.2.12479018
 - Added baseline NEON pairwise CReLU and signed-int8 first-layer kernels for the current dense NNUE network.
 - Added an AArch64 NEON FMA implementation for the L1/L2/L3 floating-point tail.
 - Added a separately compiled ARM DotProd (`SDOT`) first-layer implementation, gated by Rust's `target_feature = "dotprod"`.
+- Corrected the repeated 4-byte activation vector to reinterpret the duplicated `u32` vector directly as signed 8-bit lanes in both NEON kernels.
 - Kept the baseline ARM64 artifact free of SDOT/UDOT. Devices without DotProd must use the baseline artifact.
 - Added `.github/workflows/android.yml` to build and upload both Android variants.
 - Documented the artifacts and CPU compatibility in `README.md`.
