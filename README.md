@@ -115,6 +115,22 @@ on older CPUs than the build machine. For a portable binary, change it to
 `--cfg pext`, which uses PEXT for slider attacks. That is fast on Intel and AMD Zen 3 and
 newer but very slow on Zen 1 and Zen 2, so remove it when building for those.
 
+### Android ARM64
+
+The `.github/workflows/android.yml` workflow builds standalone Android/Bionic UCI binaries
+with the embedded `src/eval/net.nnue` network (no separate network file is required):
+
+- `anvil-<version>-android-arm64-neon`: baseline AArch64 with NEON, without DotProd instructions.
+  This is the portable ARM64 build.
+- `anvil-<version>-android-arm64-neon-dotprod`: the same engine with an SDOT-accelerated NNUE
+  first dense layer. Use it only on devices whose CPU supports the ARM DotProd extension.
+
+Both target Android API 24 with the Android NDK. The baseline NEON path vectorizes the NNUE
+feature-transformer updates, pairwise CReLU, signed-int8 first dense layer, and float layers.
+The optional DotProd path replaces the first dense-layer multiply with SDOT; it is a separate
+binary rather than a runtime-dispatched instruction path. Search, move generation, evaluation
+weights, and UCI behavior are otherwise unchanged.
+
 ## UCI
 
 Supported `go` limits: `wtime`, `btime`, `winc`, `binc`, `movestogo`, `movetime`,
