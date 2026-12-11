@@ -392,7 +392,7 @@ unsafe fn l1_neon(act: &[u8; N_HIDDEN], w: &L1Weights) -> [i32; L1] {
             continue;
         }
         let pattern = u32::from_ne_bytes(bytes);
-        let x = vreinterpretq_s8_u8(vdupq_n_u32(pattern));
+        let x = vreinterpretq_s8_u32(vdupq_n_u32(pattern));
         for block in 0..L1 / 4 {
             let weights = vld1q_s8(gw.as_ptr().add(block * 16));
             let lo = vmull_s8(vget_low_s8(x), vget_low_s8(weights));
@@ -423,7 +423,7 @@ unsafe fn l1_dotprod(act: &[u8; N_HIDDEN], w: &L1Weights) -> [i32; L1] {
             continue;
         }
         let pattern = u32::from_ne_bytes(bytes);
-        let x = vreinterpretq_s8_u8(vdupq_n_u32(pattern));
+        let x = vreinterpretq_s8_u32(vdupq_n_u32(pattern));
         for block in 0..L1 / 4 {
             let weights = vld1q_s8(gw.as_ptr().add(block * 16));
             sums[block] = vdotq_s32(sums[block], weights, x);
