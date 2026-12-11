@@ -355,6 +355,87 @@ fn l1_scalar(act: &[u8; N_HIDDEN], w: &L1Weights) -> [i32; L1] {
     out
 }
 
+// AArch64 baseline NEON. The pairwise CReLU output is kept in natural group order, matching
+// act_layout() and the weight layout prepared by decode_weights().
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn pairwise_neon(us: &[i16; N_HIDDEN], them: &[i16; N_HIDDEN], act: &mut [u8; N_HIDDEN]) {
+    use std::arch::aarch64::*;
+    let zero = vdupq_n_s16(0);
+    let max = vdupq_n_s16(QA as i16);
+    for (side, src) in [us, them].into_iter().enumerate() {
+        for i in (0..H).step_by(8) {
+            let a = vminq_s16(vmaxq_s16(vld1q_s16(src.as_ptr().add(i)), zero), max);
+            let b = vminq_s16(vmaxq_s16(vld1q_s16(src.as_ptr().add(H + i)), zero), max);
+            let lo = vshrq_n_s32::<9>(vmull_s16(vget_low_s16(a), vget_low_s16(b)));
+            let hi = vshrq_n_s32::<9>(vmull_s16(vget_high_s16(a), vget_high_s16(b)));
+            // The shifted products are in [0, 126], so the narrowing operations are exact.
+            let words = vcombine_s16(vmovn_s32(lo), vmovn_s32(hi));
+            vst1_u8(act.as_mut_ptr().add(side * H + i), vqmovun_s16(words));
+        }
+    }
+}
+
+// Baseline NEON signed-int8 x unsigned-int8 first dense layer. Activations are at most 126,
+// therefore they are also valid positive signed-int8 operands. Four output neurons are accumulated
+// per vector; the two widening multiplies and pairwise sums preserve the scalar i32 result exactly.
+#[cfg(all(target_arch = "aarch64", any(not(target_feature = "dotprod"), test)))]
+#[inline]
+unsafe fn l1_neon(act: &[u8; N_HIDDEN], w: &L1Weights) -> [i32; L1] {
+    use std::arch::aarch64::*;
+    let zero = vdupq_n_s32(0);
+    let mut sums = [zero; L1 / 4];
+    for (g, gw) in w.iter().enumerate() {
+        let a = act.as_ptr().add(g * 4);
+        let bytes = [*a, *a.add(1), *a.add(2), *a.add(3)];
+        if bytes == [0; 4] {
+            continue;
+        }
+        let pattern = u32::from_ne_bytes(bytes);
+        let x = vreinterpretq_s8_u8(vdupq_n_u32(pattern));
+        for block in 0..L1 / 4 {
+            let weights = vld1q_s8(gw.as_ptr().add(block * 16));
+            let lo = vmull_s8(vget_low_s8(x), vget_low_s8(weights));
+            let hi = vmull_s8(vget_high_s8(x), vget_high_s8(weights));
+            let rows = vpaddq_s32(vpaddlq_s16(lo), vpaddlq_s16(hi));
+            sums[block] = vaddq_s32(sums[block], rows);
+        }
+    }
+    let mut out = [0i32; L1];
+    for block in 0..L1 / 4 {
+        vst1q_s32(out.as_mut_ptr().add(block * 4), sums[block]);
+    }
+    out
+}
+
+// Optional ARMv8.2 DotProd first-layer kernel. It is compiled only into the separately labelled
+// DotProd artifact; baseline ARM64 binaries never contain or call SDOT instructions.
+#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+#[target_feature(enable = "dotprod")]
+unsafe fn l1_dotprod(act: &[u8; N_HIDDEN], w: &L1Weights) -> [i32; L1] {
+    use std::arch::aarch64::*;
+    let zero = vdupq_n_s32(0);
+    let mut sums = [zero; L1 / 4];
+    for (g, gw) in w.iter().enumerate() {
+        let a = act.as_ptr().add(g * 4);
+        let bytes = [*a, *a.add(1), *a.add(2), *a.add(3)];
+        if bytes == [0; 4] {
+            continue;
+        }
+        let pattern = u32::from_ne_bytes(bytes);
+        let x = vreinterpretq_s8_u8(vdupq_n_u32(pattern));
+        for block in 0..L1 / 4 {
+            let weights = vld1q_s8(gw.as_ptr().add(block * 16));
+            sums[block] = vdotq_s32(sums[block], weights, x);
+        }
+    }
+    let mut out = [0i32; L1];
+    for block in 0..L1 / 4 {
+        vst1q_s32(out.as_mut_ptr().add(block * 4), sums[block]);
+    }
+    out
+}
+
 // Speed round 2026-11-24: ANVIL_NO_AVX512=1 makes the dense eval take its AVX2 path even on an AVX-512 CPU, so the
 // AVX2 code can be timed on the server. Read once.
 #[cfg(target_arch = "x86_64")]
@@ -412,7 +493,20 @@ fn dense_eval(us: &[i16; N_HIDDEN], them: &[i16; N_HIDDEN], bucket: usize) -> i3
             s = l1_scalar(&act, l1w);
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut act = [0u8; N_HIDDEN];
+        unsafe { pairwise_neon(us, them, &mut act) };
+        #[cfg(target_feature = "dotprod")]
+        {
+            s = unsafe { l1_dotprod(&act, l1w) };
+        }
+        #[cfg(not(target_feature = "dotprod"))]
+        {
+            s = unsafe { l1_neon(&act, l1w) };
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let mut act = [0u8; N_HIDDEN];
         pairwise_scalar(us, them, &mut act);
@@ -423,20 +517,27 @@ fn dense_eval(us: &[i16; N_HIDDEN], them: &[i16; N_HIDDEN], bucket: usize) -> i3
     if std::is_x86_feature_detected!("fma") {
         return (unsafe { tail_fma(&s, bucket) } * OUT_SCALE as f32).round() as i32;
     }
-    let mut h2 = d.l2b[bucket];
-    for j in 0..L1 {
-        let x = (s[j] as f32 * d.l1_dequant[bucket][j] + d.l1b[bucket][j]).clamp(0.0, 1.0);
-        let h = x * x;
-        for (o, &w) in h2.iter_mut().zip(&d.l2w[bucket][j]) {
-            *o += h * w;
+    #[cfg(target_arch = "aarch64")]
+    {
+        return (unsafe { tail_neon(&s, bucket) } * OUT_SCALE as f32).round() as i32;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut h2 = d.l2b[bucket];
+        for j in 0..L1 {
+            let x = (s[j] as f32 * d.l1_dequant[bucket][j] + d.l1b[bucket][j]).clamp(0.0, 1.0);
+            let h = x * x;
+            for (o, &w) in h2.iter_mut().zip(&d.l2w[bucket][j]) {
+                *o += h * w;
+            }
         }
+        let mut out = d.l3b[bucket];
+        for (&x, &w) in h2.iter().zip(&d.l3w[bucket]) {
+            let x = x.clamp(0.0, 1.0);
+            out += w * x * x;
+        }
+        (out * OUT_SCALE as f32).round() as i32
     }
-    let mut out = d.l3b[bucket];
-    for (&x, &w) in h2.iter().zip(&d.l3w[bucket]) {
-        let x = x.clamp(0.0, 1.0);
-        out += w * x * x;
-    }
-    (out * OUT_SCALE as f32).round() as i32
 }
 
 // The f32 tail in 4 vectors of 8: L2 as broadcast-FMA rows, L3 as one dot and a horizontal sum.
@@ -482,6 +583,53 @@ unsafe fn tail_fma(s: &[i32; L1], bucket: usize) -> f32 {
     d.l3b[bucket] + _mm_cvtss_f32(q)
 }
 
+// AArch64 NEON float tail: L1 SCReLU, dense L2, and the eight-bucket output head.
+// FMA keeps the accumulation order of the scalar network while processing four outputs at once.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn tail_neon(s: &[i32; L1], bucket: usize) -> f32 {
+    use std::arch::aarch64::*;
+    let d = &WEIGHTS.dense[0];
+    let zero = vdupq_n_f32(0.0);
+    let one = vdupq_n_f32(1.0);
+    let mut h = [0.0f32; L1];
+
+    for j in (0..L1).step_by(4) {
+        let x = vcvtq_f32_s32(vld1q_s32(s.as_ptr().add(j)));
+        let y = vfmaq_f32(
+            vld1q_f32(d.l1b[bucket].as_ptr().add(j)),
+            x,
+            vld1q_f32(d.l1_dequant[bucket].as_ptr().add(j)),
+        );
+        let y = vminq_f32(vmaxq_f32(y, zero), one);
+        vst1q_f32(h.as_mut_ptr().add(j), vmulq_f32(y, y));
+    }
+
+    let mut l2 = [zero; L2 / 4];
+    for block in 0..L2 / 4 {
+        l2[block] = vld1q_f32(d.l2b[bucket].as_ptr().add(block * 4));
+    }
+    for j in 0..L1 {
+        if h[j] == 0.0 {
+            continue;
+        }
+        let hj = vdupq_n_f32(h[j]);
+        for block in 0..L2 / 4 {
+            let weights = vld1q_f32(d.l2w[bucket][j].as_ptr().add(block * 4));
+            l2[block] = vfmaq_f32(l2[block], hj, weights);
+        }
+    }
+
+    let mut sum = zero;
+    for block in 0..L2 / 4 {
+        let x = vminq_f32(vmaxq_f32(l2[block], zero), one);
+        let x2 = vmulq_f32(x, x);
+        let weights = vld1q_f32(d.l3w[bucket].as_ptr().add(block * 4));
+        sum = vfmaq_f32(sum, x2, weights);
+    }
+    d.l3b[bucket] + vaddvq_f32(sum)
+}
+
 // Where one side's features live: its king bucket's 768 rows, and a file flip
 // when its king stands on files e-h of a mirrored net.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -525,24 +673,58 @@ fn feature_indices(color: Color, kind: PieceKind, sq: usize, wv: KingView, bv: K
 
 // One side's accumulator from scratch.
 fn refresh(board: &Board, view: KingView, white_view: bool) -> [i16; N_HIDDEN] {
-    let mut acc = WEIGHTS.ft_bias;
-    for color_idx in 0..2 {
-        let color = if color_idx == 0 { Color::White } else { Color::Black };
-        for kind_idx in 0..6 {
-            let kind = PieceKind::from_idx(kind_idx);
-            let mut bb = board.piece_bb[color_idx][kind_idx];
-            while bb != 0 {
-                let sq = bb.trailing_zeros() as usize;
-                bb &= bb - 1;
-                let (feat_w, feat_b) = feature_indices(color, kind, sq, view, view);
-                let row = &WEIGHTS.ft_weights[if white_view { feat_w } else { feat_b }].w;
-                for h in 0..N_HIDDEN {
-                    acc[h] = acc[h].wrapping_add(row[h]);
+    #[cfg(target_arch = "aarch64")]
+    {
+        // At most one feature per occupied square; keep the row list bounded by the 64-square board.
+        let mut rows = [0usize; 64];
+        let mut n = 0;
+        for color_idx in 0..2 {
+            let color = if color_idx == 0 { Color::White } else { Color::Black };
+            for kind_idx in 0..6 {
+                let kind = PieceKind::from_idx(kind_idx);
+                let mut bb = board.piece_bb[color_idx][kind_idx];
+                while bb != 0 {
+                    let sq = bb.trailing_zeros() as usize;
+                    bb &= bb - 1;
+                    let (feat_w, feat_b) = feature_indices(color, kind, sq, view, view);
+                    rows[n] = if white_view { feat_w } else { feat_b };
+                    n += 1;
                 }
             }
         }
+        let mut acc = [0i16; N_HIDDEN];
+        unsafe {
+            apply_rows(
+                WEIGHTS.ft_bias.as_ptr(),
+                &rows[..n],
+                &[],
+                acc.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        acc
     }
-    acc
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut acc = WEIGHTS.ft_bias;
+        for color_idx in 0..2 {
+            let color = if color_idx == 0 { Color::White } else { Color::Black };
+            for kind_idx in 0..6 {
+                let kind = PieceKind::from_idx(kind_idx);
+                let mut bb = board.piece_bb[color_idx][kind_idx];
+                while bb != 0 {
+                    let sq = bb.trailing_zeros() as usize;
+                    bb &= bb - 1;
+                    let (feat_w, feat_b) = feature_indices(color, kind, sq, view, view);
+                    let row = &WEIGHTS.ft_weights[if white_view { feat_w } else { feat_b }].w;
+                    for h in 0..N_HIDDEN {
+                        acc[h] = acc[h].wrapping_add(row[h]);
+                    }
+                }
+            }
+        }
+        acc
+    }
 }
 
 // The last accumulator built for one king view and the pieces it was built from, so a
@@ -588,7 +770,7 @@ fn refresh_cached(entry: &mut CacheEntry, board: &Board, view: KingView, white_v
 
 // dst = src + the `adds` rows - the `subs` rows, one tile at a time; a non-null dst2 gets a copy.
 // src may be dst.
-#[cfg(not(all(target_arch = "x86_64", target_feature = "avx512bw")))]
+#[cfg(not(any(all(target_arch = "x86_64", target_feature = "avx512bw"), target_arch = "aarch64")))]
 #[inline(always)]
 unsafe fn apply_rows(src: *const i16, adds: &[usize], subs: &[usize], dst: *mut i16, dst2: *mut i16) {
     const T: usize = 64;
@@ -609,6 +791,41 @@ unsafe fn apply_rows(src: *const i16, adds: &[usize], subs: &[usize], dst: *mut 
         std::ptr::copy_nonoverlapping(t.as_ptr(), dst.add(c), T);
         if !dst2.is_null() {
             std::ptr::copy_nonoverlapping(t.as_ptr(), dst2.add(c), T);
+        }
+    }
+}
+
+// AArch64 feature-transformer updates: keep 64 accumulator values in eight NEON registers
+// while applying each changed feature row. Arithmetic intentionally wraps like the scalar path.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn apply_rows(src: *const i16, adds: &[usize], subs: &[usize], dst: *mut i16, dst2: *mut i16) {
+    use std::arch::aarch64::*;
+    const T: usize = 64;
+    const V: usize = 8;
+    let ft = &WEIGHTS.ft_weights;
+    for c in (0..N_HIDDEN).step_by(T) {
+        let mut values = [vdupq_n_s16(0); T / V];
+        for (k, value) in values.iter_mut().enumerate() {
+            *value = vld1q_s16(src.add(c + V * k));
+        }
+        for &f in adds {
+            let row = ft[f].w.as_ptr().add(c);
+            for (k, value) in values.iter_mut().enumerate() {
+                *value = vaddq_s16(*value, vld1q_s16(row.add(V * k)));
+            }
+        }
+        for &f in subs {
+            let row = ft[f].w.as_ptr().add(c);
+            for (k, value) in values.iter_mut().enumerate() {
+                *value = vsubq_s16(*value, vld1q_s16(row.add(V * k)));
+            }
+        }
+        for (k, value) in values.iter().enumerate() {
+            vst1q_s16(dst.add(c + V * k), *value);
+            if !dst2.is_null() {
+                vst1q_s16(dst2.add(c + V * k), *value);
+            }
         }
     }
 }
@@ -995,6 +1212,104 @@ mod tests {
         for head in [mixed, [127; 2 * N_HIDDEN], [-127; 2 * N_HIDDEN]] {
             let want = screlu_dot_scalar(&us, &them, &head, 255);
             assert_eq!(screlu_dot(&us, &them, &head, 255), want);
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_feature_row_updates_match_wrapping_scalar() {
+        let mut seed = 0xA076_1D64_78BD_642Fu64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let src: [i16; N_HIDDEN] = std::array::from_fn(|_| next() as i16);
+        let adds: Vec<usize> = (0..9).map(|_| next() as usize % WEIGHTS.ft_weights.len()).collect();
+        let subs: Vec<usize> = (0..7).map(|_| next() as usize % WEIGHTS.ft_weights.len()).collect();
+        let mut expected = src;
+        for &row in &adds {
+            for (value, &weight) in expected.iter_mut().zip(&WEIGHTS.ft_weights[row].w) {
+                *value = value.wrapping_add(weight);
+            }
+        }
+        for &row in &subs {
+            for (value, &weight) in expected.iter_mut().zip(&WEIGHTS.ft_weights[row].w) {
+                *value = value.wrapping_sub(weight);
+            }
+        }
+        let (mut actual, mut duplicate) = ([0i16; N_HIDDEN], [0i16; N_HIDDEN]);
+        unsafe {
+            apply_rows(
+                src.as_ptr(),
+                &adds,
+                &subs,
+                actual.as_mut_ptr(),
+                duplicate.as_mut_ptr(),
+            )
+        };
+        assert_eq!(actual, expected);
+        assert_eq!(duplicate, expected);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_dense_layers_match_scalar() {
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..32 {
+            let us: [i16; N_HIDDEN] = std::array::from_fn(|_| (next() % 900) as i16 - 300);
+            let them: [i16; N_HIDDEN] = std::array::from_fn(|_| (next() % 900) as i16 - 300);
+            let weights: Box<L1Weights> = Box::new(std::array::from_fn(|_| {
+                std::array::from_fn(|_| (next() % 255) as i8)
+            }));
+            let mut expected_act = [0u8; N_HIDDEN];
+            pairwise_scalar(&us, &them, &mut expected_act);
+            let mut actual_act = [0u8; N_HIDDEN];
+            unsafe { pairwise_neon(&us, &them, &mut actual_act) };
+            assert_eq!(actual_act, expected_act);
+            assert_eq!(unsafe { l1_neon(&actual_act, &weights) }, l1_scalar(&expected_act, &weights));
+            #[cfg(target_feature = "dotprod")]
+            assert_eq!(unsafe { l1_dotprod(&actual_act, &weights) }, l1_scalar(&expected_act, &weights));
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_tail_matches_scalar_with_fma_tolerance() {
+        let d = &WEIGHTS.dense[0];
+        let reference = |s: &[i32; L1], bucket: usize| {
+            let mut h = [0.0f32; L1];
+            for j in 0..L1 {
+                let x = (s[j] as f32 * d.l1_dequant[bucket][j] + d.l1b[bucket][j]).clamp(0.0, 1.0);
+                h[j] = x * x;
+            }
+            let mut h2 = d.l2b[bucket];
+            for j in 0..L1 {
+                for (o, &w) in h2.iter_mut().zip(&d.l2w[bucket][j]) {
+                    *o += h[j] * w;
+                }
+            }
+            let mut out = d.l3b[bucket];
+            for (&x, &w) in h2.iter().zip(&d.l3w[bucket]) {
+                let x = x.clamp(0.0, 1.0);
+                out += w * x * x;
+            }
+            out
+        };
+        for bucket in 0..N_BUCKETS {
+            for shift in [-7, -1, 0, 1, 7] {
+                let s = std::array::from_fn(|j| (j as i32 - 8) * 8192 + shift * (j as i32 + 1));
+                let got = unsafe { tail_neon(&s, bucket) };
+                let want = reference(&s, bucket);
+                assert!((got - want).abs() <= 0.0005, "bucket {bucket}: {got} != {want}");
+            }
         }
     }
 
